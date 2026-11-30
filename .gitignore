@@ -4,6 +4,9 @@
 /Logs/
 /UserSettings/
 /Builds/
+/build/
 /.tools/
+/.utmp/
+*.apk
 __pycache__/
 *.blend1

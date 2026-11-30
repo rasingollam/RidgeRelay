@@ -131,6 +131,10 @@ namespace RidgeRelay.Editor
 
         private static void ObserveLog(string message, string stackTrace, LogType type)
         {
+            // Unity 6.6 can run editor search indexing as Play Mode initializes.
+            if (type == LogType.Exception && stackTrace.Contains("UnityEditor.Search.SearchInit.IndexationOnStartup"))
+                return;
+
             if (runtimeError == null && (type == LogType.Error || type == LogType.Exception || type == LogType.Assert))
                 runtimeError = message + "\n" + stackTrace;
         }
@@ -138,9 +142,9 @@ namespace RidgeRelay.Editor
         private static IEnumerable<Func<bool>> Check()
         {
             yield return null;
-            var game = UnityEngine.Object.FindFirstObjectByType<RaceGame>();
-            var hud = UnityEngine.Object.FindFirstObjectByType<RaceHud>();
-            var camera = UnityEngine.Object.FindFirstObjectByType<Camera>();
+            var game = UnityEngine.Object.FindAnyObjectByType<RaceGame>();
+            var hud = UnityEngine.Object.FindAnyObjectByType<RaceHud>();
+            var camera = UnityEngine.Object.FindAnyObjectByType<Camera>();
             Require(game != null && hud != null && camera != null, "Race scene did not initialize.");
             Require(RaceField != null, "Could not observe the active race.");
             GameObject courier = GameObject.Find("Player courier");
@@ -213,6 +217,17 @@ namespace RidgeRelay.Editor
             yield return () => race.Phase == RacePhase.Running;
 
             RunnerState runner = race.Runners[0];
+            currentStep = "checking running leg motion";
+            yield return () => animator.GetCurrentAnimatorStateInfo(0).IsName("Run") && !animator.IsInTransition(0);
+            Transform thigh = Array.Find(animator.GetComponentsInChildren<Transform>(), bone => bone.name == "thigh.L");
+            Require(thigh != null, "The courier's animated leg bone is missing.");
+            Quaternion firstLegPose = thigh.localRotation;
+            float motionAt = race.Clock;
+            yield return () => race.Clock >= motionAt + 0.11f;
+            bool legMoved = Quaternion.Angle(firstLegPose, thigh.localRotation) > 3;
+            yield return () => race.Clock >= motionAt + 0.23f;
+            Require(legMoved || Quaternion.Angle(firstLegPose, thigh.localRotation) > 3,
+                "The courier must change leg poses while running.");
             Vector3 coursePosition = TrackView.Sample(runner.Distance, runner.Lateral).Position;
             Vector3 toRunner = coursePosition - camera.transform.position;
             Require(toRunner.magnitude > 3 && Vector3.Dot(camera.transform.forward, toRunner) > 0,
@@ -236,17 +251,19 @@ namespace RidgeRelay.Editor
             Press();
             yield return null;
 
-            currentStep = "swiping and jumping with simultaneous touches";
+            currentStep = "swiping sideways and up with simultaneous touches";
             Vector2 center = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
             Vector2 swipe = center + Vector2.right * (Screen.height * 0.22f * (inwardLane - startingLane));
-            Vector2 jump = ControlPosition(hud, "JUMP");
+            Vector2 jumpStart = center + Vector2.left * (Screen.width * 0.15f);
+            Vector2 jumpEnd = jumpStart + Vector2.up * (Screen.height * 0.22f);
             SetTouch(1, TouchPhase.Began, center);
+            SetTouch(2, TouchPhase.Began, jumpStart);
             yield return null;
             SetTouch(1, TouchPhase.Moved, swipe);
-            SetTouch(2, TouchPhase.Began, jump);
+            SetTouch(2, TouchPhase.Moved, jumpEnd);
             yield return () => runner.Lane == inwardLane && runner.Height > 0;
             SetTouch(1, TouchPhase.Ended, swipe);
-            SetTouch(2, TouchPhase.Ended, jump);
+            SetTouch(2, TouchPhase.Ended, jumpEnd);
             yield return null;
             Press(outward);
             yield return () => runner.Lane == startingLane;
@@ -255,12 +272,44 @@ namespace RidgeRelay.Editor
             currentStep = "collecting and using Tailwind";
             // The left start lane reaches the first Tailwind before the other racers.
             yield return () => runner.Held == Gadget.Tailwind || runner.Distance > 49;
-            Require(runner.Held == Gadget.Tailwind && HasLabel(hud, "TAILWIND"),
-                "The first pickup should load the gadget button.");
+            Require(runner.Held == Gadget.Tailwind && HasLabel(hud, "TAILWIND") &&
+                HasLabel(hud, "Tap to sprint faster"),
+                "The first pickup should show the gadget and explain its effect.");
             Press(Key.E);
             yield return () => runner.Boost > 0;
             Press();
             Require(runner.Held == Gadget.None, "Using Tailwind should empty the gadget slot.");
+            yield return null;
+            RaceEffects effects = game.GetComponent<RaceEffects>();
+            Require(effects != null && Array.Exists(effects.GetComponentsInChildren<MeshRenderer>(),
+                renderer => renderer.enabled && renderer.name == "Wind strand" &&
+                    renderer.sharedMaterial.name == "Tailwind"),
+                "Tailwind use should show an active trail.");
+
+            currentStep = "collecting Magnet and tapping the power button";
+            Press(Key.RightArrow);
+            yield return () => runner.Lane == 0;
+            Press();
+            yield return () => runner.Held == Gadget.Magnet || runner.Distance > 88;
+            Require(runner.Held == Gadget.Magnet && HasLabel(hud, "MAGNET"), "The second gate should award Magnet.");
+            // The faster local racer may be leading. Arrange a forward target
+            // explicitly so this input check exercises the forward-only Magnet.
+            RunnerState magnetTarget = race.Runners[1];
+            typeof(RunnerState).GetProperty(nameof(RunnerState.Distance)).SetValue(magnetTarget, runner.Distance + 8);
+            typeof(RunnerState).GetProperty(nameof(RunnerState.Recovery)).SetValue(magnetTarget, 0f);
+            typeof(RunnerState).GetProperty(nameof(RunnerState.Shield)).SetValue(magnetTarget, 0f);
+            yield return null;
+            Vector2 magnetButton = ControlPosition(hud, "MAGNET");
+            SetTouch(1, TouchPhase.Began, magnetButton);
+            yield return () => runner.CastPower == Gadget.Magnet && runner.CastTime > 0;
+            SetTouch(1, TouchPhase.Ended, magnetButton);
+            Require(runner.Held == Gadget.None, "Tapping Magnet should consume the pickup.");
+            yield return () => runner.CastPower == Gadget.None;
+            yield return null;
+            Require(Array.Exists(effects.GetComponentsInChildren<MeshRenderer>(),
+                renderer => renderer.enabled && renderer.name == "Power impact" &&
+                    renderer.sharedMaterial.name == "Magnet field"),
+                "Magnet should display its impact on rivals.");
 
             currentStep = "completing the course";
             Time.timeScale = 8;
